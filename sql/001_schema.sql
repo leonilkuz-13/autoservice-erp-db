@@ -2,10 +2,6 @@ CREATE SCHEMA IF NOT EXISTS erp;
 ALTER DATABASE autoservice SET search_path TO erp, public;
 SET search_path TO erp, public;
 
--- =========================================================
--- ENUM-типы
--- =========================================================
-
 CREATE TYPE engine_type_enum AS ENUM (
     'petrol',        -- бензин
     'diesel',        -- дизель
@@ -21,6 +17,13 @@ CREATE TYPE visit_status_enum AS ENUM (
     'completed'      -- выполнена
 );
 
+CREATE TYPE booking_status_enum AS ENUM (
+    'scheduled',     -- запланировано
+    'in_progress',   -- в работе
+    'completed',     -- завершено
+    'cancelled'      -- отменено
+);
+
 CREATE TYPE work_order_status_enum AS ENUM (
     'accepted',      -- принят
     'in_progress',   -- в работе
@@ -29,16 +32,12 @@ CREATE TYPE work_order_status_enum AS ENUM (
     'issued'         -- выдан
 );
 
-CREATE TYPE lift_booking_status_enum AS ENUM (
-    'scheduled',     -- запланировано
-    'in_progress',   -- в работе
-    'completed',     -- завершено
-    'cancelled'      -- отменено
+CREATE TYPE absence_reason_enum AS ENUM (
+    'vacation',      -- отпуск
+    'sick_leave',    -- больничный
+    'day_off',       -- отгул
+    'break'          -- перерыв
 );
-
--- =========================================================
--- 1. Сервисные центры и их специализации
--- =========================================================
 
 CREATE TABLE service_centers (
     id      INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -63,10 +62,6 @@ CREATE TABLE service_center_specializations (
     PRIMARY KEY (service_center_id, specialization_id)
 );
 
--- =========================================================
--- 2. Клиенты
--- =========================================================
-
 CREATE TABLE clients (
     id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     full_name TEXT NOT NULL,
@@ -75,10 +70,6 @@ CREATE TABLE clients (
 
     CHECK (phone IS NOT NULL OR email IS NOT NULL)
 );
-
--- =========================================================
--- 3. Автомобили, марки и модели
--- =========================================================
 
 CREATE TABLE brands (
     id      INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -98,16 +89,11 @@ CREATE TABLE vehicles (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     vin             TEXT             NOT NULL UNIQUE,
     car_model_id    INTEGER          NOT NULL REFERENCES car_models (id) ON DELETE RESTRICT,
-    production_year INTEGER          NOT NULL
-        CHECK (production_year >= 1900 AND production_year <= EXTRACT(YEAR FROM CURRENT_DATE) + 1),
+    production_year INTEGER          NOT NULL CHECK (production_year >= 1900 AND production_year <= EXTRACT(YEAR FROM CURRENT_DATE) + 1),
     mileage         INTEGER          NOT NULL DEFAULT 0 CHECK (mileage >= 0),
     engine_type     engine_type_enum NOT NULL,
     owner_id        BIGINT           NOT NULL REFERENCES clients (id) ON DELETE RESTRICT
 );
-
--- =========================================================
--- 4. Технические специализации, категории и услуги
--- =========================================================
 
 CREATE TABLE work_specializations (
     id   SMALLINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -135,10 +121,6 @@ CREATE TABLE services (
     UNIQUE (id, specialization_id)
 );
 
--- =========================================================
--- 5. Мастера, подъёмники и их специализации
--- =========================================================
-
 CREATE TABLE masters (
     id                INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     service_center_id INTEGER        NOT NULL REFERENCES service_centers (id) ON DELETE RESTRICT,
@@ -157,55 +139,99 @@ CREATE TABLE master_specialization_links (
     PRIMARY KEY (master_id, specialization_id)
 );
 
+-- когда мастер выходит на смену
+CREATE TABLE master_shifts (
+    id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    master_id INTEGER     NOT NULL REFERENCES masters (id) ON DELETE CASCADE,
+    starts_at TIMESTAMPTZ NOT NULL,
+    ends_at   TIMESTAMPTZ NOT NULL,
+
+    CHECK (ends_at > starts_at)
+);
+-- исключение мастера из графика
+CREATE TABLE master_absences (
+    id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    master_id INTEGER             NOT NULL REFERENCES masters (id) ON DELETE CASCADE,
+    starts_at TIMESTAMPTZ         NOT NULL,
+    ends_at   TIMESTAMPTZ         NULL, -- NULL, если дата выхода ещё неизвестна (напр. открытый больничный)
+    reason    absence_reason_enum NOT NULL,
+
+    CHECK (ends_at IS NULL OR ends_at > starts_at)
+);
+
+-- тип подъемников
+CREATE TABLE lift_types (
+    id SMALLINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+-- сами подъемники
 CREATE TABLE lifts (
     id                INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    service_center_id INTEGER NOT NULL REFERENCES service_centers (id) ON DELETE CASCADE,
-    code              TEXT    NOT NULL CHECK (length(trim(code)) > 0),
-    is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+    service_center_id INTEGER  NOT NULL REFERENCES service_centers (id) ON DELETE CASCADE,
+    lift_type_id      SMALLINT NOT NULL REFERENCES lift_types (id) ON DELETE RESTRICT,
+    code              TEXT     NOT NULL CHECK (length(trim(code)) > 0),
+    is_active         BOOLEAN  NOT NULL DEFAULT TRUE,
 
     UNIQUE (service_center_id, code),
     UNIQUE (service_center_id, id)
 );
 
-CREATE TABLE lift_specialization_links (
-    lift_id           INTEGER  NOT NULL REFERENCES lifts (id) ON DELETE CASCADE,
-    specialization_id SMALLINT NOT NULL REFERENCES work_specializations (id) ON DELETE RESTRICT,
+-- перечисляет, на каких типах оборудования можно делать конкретную услугу
+CREATE TABLE service_lift_types (
+    service_id   INTEGER  NOT NULL REFERENCES services (id) ON DELETE CASCADE,
+    lift_type_id SMALLINT NOT NULL REFERENCES lift_types (id) ON DELETE RESTRICT,
 
-    PRIMARY KEY (lift_id, specialization_id)
+    PRIMARY KEY (service_id, lift_type_id)
 );
 
--- =========================================================
--- 6. Визиты клиентов и бронирование ресурсов
--- =========================================================
+-- счетчик количества подъемниклв
+CREATE VIEW service_center_lift_counts AS
+SELECT
+    c.id AS service_center_id,
+    count(l.id) AS lift_count,
+    count(l.id) FILTER (WHERE l.is_active) AS active_lift_count
+FROM service_centers c
+LEFT JOIN lifts l ON l.service_center_id = c.id
+GROUP BY c.id;
+
 
 CREATE TABLE client_visits (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     client_id         BIGINT            NOT NULL REFERENCES clients (id) ON DELETE RESTRICT,
     vehicle_id        BIGINT            NOT NULL REFERENCES vehicles (id) ON DELETE RESTRICT,
-    service_id        INTEGER           NOT NULL REFERENCES services (id) ON DELETE RESTRICT,
+    service_id        INTEGER           NULL     REFERENCES services (id) ON DELETE RESTRICT, -- можно удалить совсем
     service_center_id INTEGER           NOT NULL REFERENCES service_centers (id) ON DELETE RESTRICT,
+    visit_datetime    TIMESTAMPTZ       NOT NULL,
     status            visit_status_enum NOT NULL DEFAULT 'scheduled',
 
     UNIQUE (service_center_id, id)
 );
 
+ -- каким ресурсами выполняется 
 CREATE TABLE resource_bookings (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    service_center_id INTEGER                  NOT NULL,
-    visit_id          BIGINT                   NOT NULL,
-    service_id        INTEGER                  NOT NULL,
-    specialization_id SMALLINT                 NOT NULL,
-    master_id         INTEGER                  NOT NULL,
-    lift_id           INTEGER                  NULL, -- NULL, если работа без подъёмника
-    planned_start     TIMESTAMPTZ              NOT NULL,
-    planned_end       TIMESTAMPTZ              NOT NULL,
-    actual_start      TIMESTAMPTZ              NULL,
-    actual_end        TIMESTAMPTZ              NULL,
-    status            lift_booking_status_enum NOT NULL DEFAULT 'scheduled',
+    service_center_id INTEGER             NOT NULL,
+    visit_id          BIGINT              NOT NULL,
+    service_id        INTEGER             NOT NULL,
+    specialization_id SMALLINT            NOT NULL,
+    master_id         INTEGER             NOT NULL,
+    lift_id           INTEGER             NULL, -- NULL, если работа без подъёмника
+    planned_start     TIMESTAMPTZ         NOT NULL,
+    planned_end       TIMESTAMPTZ         NOT NULL,
+    actual_start      TIMESTAMPTZ         NULL,
+    actual_end        TIMESTAMPTZ         NULL,
+    status            booking_status_enum NOT NULL DEFAULT 'scheduled',
 
     CHECK (planned_end > planned_start),
     CHECK (actual_end IS NULL OR actual_start IS NOT NULL),
     CHECK (actual_end IS NULL OR actual_end >= actual_start),
+    CHECK (
+        (status = 'scheduled'   AND actual_start IS NULL AND actual_end IS NULL)
+        OR (status = 'in_progress' AND actual_start IS NOT NULL AND actual_end IS NULL)
+        OR (status = 'completed'   AND actual_start IS NOT NULL AND actual_end IS NOT NULL)
+        OR (status = 'cancelled')
+    ),
 
     FOREIGN KEY (service_id, specialization_id)
         REFERENCES services (id, specialization_id) ON DELETE RESTRICT,
@@ -216,15 +242,10 @@ CREATE TABLE resource_bookings (
     FOREIGN KEY (master_id, specialization_id)
         REFERENCES master_specialization_links (master_id, specialization_id) ON DELETE RESTRICT,
     FOREIGN KEY (service_center_id, lift_id)
-        REFERENCES lifts (service_center_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (lift_id, specialization_id)
-        REFERENCES lift_specialization_links (lift_id, specialization_id) ON DELETE RESTRICT
+        REFERENCES lifts (service_center_id, id) ON DELETE RESTRICT
 );
 
--- =========================================================
--- 7. Заказ-наряды, работы, мастера и запчасти
--- =========================================================
-
+-- заказ-наряд
 CREATE TABLE work_orders (
     id                    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     visit_id              BIGINT                 NOT NULL UNIQUE REFERENCES client_visits (id) ON DELETE RESTRICT,
@@ -241,10 +262,14 @@ CREATE TABLE work_orders (
 );
 
 CREATE TABLE order_services (
-    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    work_order_id BIGINT         NOT NULL REFERENCES work_orders (id) ON DELETE CASCADE,
-    service_id    INTEGER        NOT NULL REFERENCES services (id) ON DELETE RESTRICT,
-    price         NUMERIC(12, 2) NOT NULL CHECK (price >= 0)
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    work_order_id  BIGINT         NOT NULL REFERENCES work_orders (id) ON DELETE CASCADE,
+    service_id     INTEGER        NOT NULL REFERENCES services (id) ON DELETE RESTRICT,
+    price          NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
+    standard_hours NUMERIC(6, 2)  NOT NULL CHECK (standard_hours > 0),
+    completed_at   TIMESTAMPTZ    NULL,
+
+    UNIQUE (work_order_id, id)
 );
 
 CREATE TABLE order_service_masters (
@@ -255,10 +280,7 @@ CREATE TABLE order_service_masters (
     PRIMARY KEY (order_service_id, master_id)
 );
 
--- =========================================================
--- 8. Запчасти, расход в заказах и склад филиала
--- =========================================================
-
+-- общие ресурсы на все филиалы
 CREATE TABLE parts (
     id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     sku           TEXT           NOT NULL CHECK (length(trim(sku)) > 0),
@@ -270,15 +292,7 @@ CREATE TABLE parts (
     UNIQUE (manufacturer, sku)
 );
 
-CREATE TABLE order_parts (
-    work_order_id BIGINT         NOT NULL REFERENCES work_orders (id) ON DELETE CASCADE,
-    part_id       BIGINT         NOT NULL REFERENCES parts (id) ON DELETE RESTRICT,
-    quantity      INTEGER        NOT NULL CHECK (quantity > 0),
-    unit_price    NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0),
-
-    PRIMARY KEY (work_order_id, part_id)
-);
-
+-- ресурсы на филиал
 CREATE TABLE inventory (
     service_center_id INTEGER NOT NULL REFERENCES service_centers (id) ON DELETE CASCADE,
     part_id           BIGINT  NOT NULL REFERENCES parts (id) ON DELETE RESTRICT,
@@ -288,16 +302,27 @@ CREATE TABLE inventory (
     PRIMARY KEY (service_center_id, part_id)
 );
 
--- =========================================================
--- 9. Рейтинг и гарантии
--- =========================================================
+CREATE TABLE order_parts (
+    work_order_id BIGINT         NOT NULL REFERENCES work_orders (id) ON DELETE CASCADE,
+    part_id       BIGINT         NOT NULL REFERENCES parts (id) ON DELETE RESTRICT,
+    quantity      INTEGER        NOT NULL CHECK (quantity > 0),
+    unit_price    NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0),
+
+    PRIMARY KEY (work_order_id, part_id)
+);
 
 CREATE TABLE ratings (
-    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    work_order_id BIGINT   NOT NULL REFERENCES work_orders (id) ON DELETE RESTRICT,
-    master_id     INTEGER  NOT NULL REFERENCES masters (id) ON DELETE RESTRICT,
-    rating        SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    work_order_id    BIGINT      NOT NULL,
+    order_service_id BIGINT      NOT NULL,
+    master_id        INTEGER     NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rating           SMALLINT    NOT NULL CHECK (rating BETWEEN 1 AND 5),
 
+    FOREIGN KEY (work_order_id, order_service_id)
+        REFERENCES order_services (work_order_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (order_service_id, master_id)
+        REFERENCES order_service_masters (order_service_id, master_id) ON DELETE RESTRICT,
     UNIQUE (work_order_id, master_id)
 );
 
@@ -314,64 +339,3 @@ CREATE TABLE warranties (
         OR (voided_at IS NOT NULL AND voided_reason IS NOT NULL AND length(trim(voided_reason)) > 0)
     )
 );
-
--- =========================================================
--- 10. Триггер проверки бронирования ресурсов
--- =========================================================
-
-CREATE OR REPLACE FUNCTION check_resource_booking()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    v_requires_lift BOOLEAN;
-    v_master_active BOOLEAN;
-    v_lift_active   BOOLEAN;
-BEGIN
-    IF NEW.status NOT IN ('scheduled', 'in_progress') THEN
-        RETURN NEW;
-    END IF;
-
-    SELECT s.requires_lift
-    INTO v_requires_lift
-    FROM services s
-    WHERE s.id = NEW.service_id;
-
-    IF FOUND AND v_requires_lift AND NEW.lift_id IS NULL THEN
-        RAISE EXCEPTION 'Услуга id=% требует назначения подъёмника', NEW.service_id
-            USING ERRCODE = 'check_violation';
-    END IF;
-
-    SELECT m.is_active
-    INTO v_master_active
-    FROM masters m
-    WHERE m.id = NEW.master_id
-    FOR SHARE;
-
-    IF FOUND AND NOT v_master_active THEN
-        RAISE EXCEPTION 'Мастер id=% неактивен', NEW.master_id
-            USING ERRCODE = 'check_violation';
-    END IF;
-
-    IF NEW.lift_id IS NOT NULL THEN
-        SELECT l.is_active
-        INTO v_lift_active
-        FROM lifts l
-        WHERE l.id = NEW.lift_id
-        FOR SHARE;
-
-        IF FOUND AND NOT v_lift_active THEN
-            RAISE EXCEPTION 'Подъёмник id=% неактивен', NEW.lift_id
-                USING ERRCODE = 'check_violation';
-        END IF;
-    END IF;
-
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER trg_resource_bookings_check
-    BEFORE INSERT OR UPDATE
-    ON resource_bookings
-    FOR EACH ROW
-    EXECUTE FUNCTION check_resource_booking();
